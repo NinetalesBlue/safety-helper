@@ -436,7 +436,10 @@
           if (!confirmed.includes(idx)) confirmed.push(idx);
           const total = rec.ai_result.risks.length;
           const newStatus = (confirmed.length + (rec.false_alarm_risks?.length || 0)) >= total ? 'confirmed' : 'pending';
-          await supabaseClient.from('risks').update({ confirmed_risks: confirmed, status: newStatus }).eq('id', rid);
+          const { data: updated, error: upErr } = await supabaseClient.from('risks')
+  .update({ confirmed_risks: confirmed, status: newStatus }).eq('id', rid).select();
+if (upErr) { alert('更新失败：' + upErr.message); return; }
+if (!updated || updated.length === 0) { alert('这条记录没有更新成功，通常是 RLS 缺少 UPDATE 策略'); return; }
           addLog('确认隐患', `记录${rid} 确认${idx}`);
           renderSafetyPage('records');
         }

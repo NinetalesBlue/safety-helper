@@ -246,8 +246,16 @@
             headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({ image_base64: base64 })
           });
-          if (!resp.ok) { const errData = await resp.json(); throw new Error(errData.error || '请求失败'); }
-          const { analysis } = await resp.json();
+          if (!resp.ok) {
+            // 兼容服务端返回非 JSON（如网关 5xx 纯文本）的情况
+            const rawErr = await resp.text();
+            let msg = rawErr;
+            try { msg = JSON.parse(rawErr).error || rawErr; } catch (e) {}
+            throw new Error(msg || '请求失败');
+          }
+          const resultData = await resp.json();
+          const analysis = resultData.analysis;
+          if (!analysis || !Array.isArray(analysis.risks)) throw new Error('服务端返回数据结构异常');
           addLog('拍照分析', `隐患数 ${analysis.risks.length}`);
           let riskHtml = '';
           analysis.risks.forEach(r => riskHtml += `<div class="risk-item severity-${r.severity==='高'?'high':(r.severity==='中'?'medium':'low')}"><span class="risk-tag tag-${r.severity==='高'?'high':(r.severity==='中'?'medium':'low')}">${r.severity}风险</span><strong>${r.type}</strong><p>${r.description}</p><p>📝 ${r.suggestion}</p></div>`);
@@ -403,9 +411,90 @@
     });
   }
 
+  // ==== DELETE-LOGIC-START ====
+  const DELETE_WINDOW_MS = 48 * 3600 * 1000;
+
+  // 删除权限与时间窗口判定：48小时外一律拒绝；管理员可删任意人，安全员只能删自己
+  function canDeleteRecord(record, currentUserId, role, now) {
+    const ts = Date.parse((record && record.upload_time) || '');
+    if (!Number.isFinite(ts)) return { ok: false, reason: '记录时间无法解析，已拒绝删除' };
+    if (now - ts > DELETE_WINDOW_MS) return { ok: false, reason: '该记录已超出48小时删除窗口，不允许删除' };
+    if (role === 'admin') return { ok: true, reason: '' };
+    if (record.user_id !== currentUserId) return { ok: false, reason: '安全员只能删除自己的记录' };
+    return { ok: true, reason: '' };
+  }
+
+  // 删除单条隐患：三个数组同步重排，否则确认状态会整体错位
+  function removeRiskItem(record, idx) {
+    const risks = (record.ai_result && record.ai_result.risks) || [];
+    const newRisks = risks.filter((_, i) => i !== idx);
+    const remap = (arr) => (arr || []).filter(i => i !== idx).map(i => (i > idx ? i - 1 : i));
+    const confirmed = remap(record.confirmed_risks);
+    const falseAlarm = remap(record.false_alarm_risks);
+    const isEmpty = newRisks.length === 0;
+    let status = record.status;
+    if (!isEmpty) {
+      const handled = confirmed.length + falseAlarm.length;
+      status = handled >= newRisks.length ? (confirmed.length > 0 ? 'confirmed' : 'false_alarm') : 'pending';
+    }
+    return {
+      ai_result: { risks: newRisks },
+      confirmed_risks: confirmed,
+      false_alarm_risks: falseAlarm,
+      status: status,
+      isEmpty: isEmpty
+    };
+  }
+
+  function parseStoragePath(url) {
+    if (!url || typeof url !== 'string') return null;
+    const m = url.match(/\/storage\/v1\/object\/(?:public|sign)\/([^?]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  // 只在整条删除时清理图片；删部分隐患保留原图
+  function collectStoragePaths(record, deleteWholeRecord) {
+    if (!deleteWholeRecord) return [];
+    const out = [];
+    [record.image_path, record.fix_image_path].forEach(u => {
+      const p = parseStoragePath(u);
+      if (p) out.push(p);
+    });
+    return out;
+  }
+  // ==== DELETE-LOGIC-END ====
+
+  // 删除确认框：复用 modal 样式，正文固定提示不可恢复
+  function confirmDeleteModal(title, detail) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div');
+      overlay.className = 'modal-overlay';
+      overlay.innerHTML = `
+        <div class="modal-box">
+          <h3 style="margin-bottom:10px; color:#c0392b;">⚠️ ${title}</h3>
+          <p style="font-size:14px; line-height:1.7;">${detail}</p>
+          <p style="font-size:13px; color:#c0392b; margin-top:10px; font-weight:600;">
+            该操作直接从数据库删除，不可恢复。
+          </p>
+          <div style="display:flex; gap:10px; margin-top:18px;">
+            <button class="btn btn-danger" id="confirmDelYes">确认删除</button>
+            <button class="btn btn-outline" id="confirmDelNo">取消</button>
+          </div>
+        </div>`;
+      document.body.appendChild(overlay);
+      document.getElementById('confirmDelYes').addEventListener('click', () => {
+        document.body.removeChild(overlay); resolve(true);
+      });
+      document.getElementById('confirmDelNo').addEventListener('click', () => {
+        document.body.removeChild(overlay); resolve(false);
+      });
+    });
+  }
+
   function renderRecordCard(record) {
     const statusMap = { pending:'⏳待处理', confirmed:'✅已确认', false_alarm:'❌误报', fixed:'🔧已整改' };
     const risks = record.ai_result?.risks || [];
+    const canDel = canDeleteRecord(record, currentUser?.id, userProfile?.role, Date.now()).ok;
     let riskHtml = '';
     risks.forEach((risk, idx) => {
       const isConfirmed = record.confirmed_risks?.includes(idx);
@@ -413,6 +502,7 @@
         <span class="risk-tag tag-${risk.severity==='高'?'high':(risk.severity==='中'?'medium':'low')}">${risk.severity}风险</span>
         <strong>${risk.type}</strong><p>${risk.description}</p><p>📝 ${risk.suggestion}</p>
         ${record.status === 'pending' ? `<div class="action-buttons"><button class="btn btn-sm btn-success confirm-risk" data-rid="${record.id}" data-idx="${idx}">✔ 确认</button><button class="btn btn-sm btn-outline false-alarm" data-rid="${record.id}" data-idx="${idx}">⚠ 误报</button></div>` : (isConfirmed ? '<span style="color:green;">已确认</span>' : '')}
+        ${canDel ? `<div class="action-buttons"><button class="btn btn-sm btn-outline delete-risk-item" data-rid="${record.id}" data-idx="${idx}" style="color:#c0392b;border-color:#c0392b;">✕ 删除此项</button></div>` : ''}
       </div>`;
     });
     const imgHtml = record.image_path ? `<a href="${record.image_path}" target="_blank"><img src="${record.image_path}" style="width:100%;max-height:150px;object-fit:cover;border-radius:10px;margin:8px 0;cursor:pointer;" title="点击查看原图"></a>` : '';
@@ -423,6 +513,7 @@
       ${imgHtml}
       ${riskHtml}
       ${record.status === 'confirmed' || record.status === 'fixed' ? `<div style="margin-top:10px;">${record.status === 'confirmed' ? `<button class="btn btn-sm btn-outline upload-fix" data-rid="${record.id}">📎 整改照片</button>` : ''}${record.fix_image_path ? `<a href="${record.fix_image_path}" target="_blank"><img src="${record.fix_image_path}" style="width:100%;max-height:120px;border-radius:8px;cursor:pointer;"></a>` : ''}${record.fix_desc ? `<p>📄 ${record.fix_desc}</p>` : ''}</div>` : ''}
+      ${canDel ? `<div style="margin-top:12px; text-align:right;"><button class="btn btn-sm btn-danger delete-record" data-rid="${record.id}">🗑 删除本条记录</button></div>` : ''}
     </div>`;
   }
 
@@ -430,16 +521,16 @@
     document.querySelectorAll('.confirm-risk').forEach(btn => {
       btn.addEventListener('click', async function() {
         const rid = +this.dataset.rid, idx = +this.dataset.idx;
-        const { data: rec } = await supabaseClient.from('risks').select('*').eq('id', rid).single();
+        const { data: rec, error: selErr } = await supabaseClient.from('risks').select('*').eq('id', rid).single();
+        if (selErr) { alert('读取记录失败：' + selErr.message); return; }
         if (rec && rec.status === 'pending') {
           let confirmed = rec.confirmed_risks || [];
           if (!confirmed.includes(idx)) confirmed.push(idx);
           const total = rec.ai_result.risks.length;
           const newStatus = (confirmed.length + (rec.false_alarm_risks?.length || 0)) >= total ? 'confirmed' : 'pending';
-          const { data: updated, error: upErr } = await supabaseClient.from('risks')
-  .update({ confirmed_risks: confirmed, status: newStatus }).eq('id', rid).select();
-if (upErr) { alert('更新失败：' + upErr.message); return; }
-if (!updated || updated.length === 0) { alert('这条记录没有更新成功，通常是 RLS 缺少 UPDATE 策略'); return; }
+          const { data: updated, error: upErr } = await supabaseClient.from('risks').update({ confirmed_risks: confirmed, status: newStatus }).eq('id', rid).select();
+          if (upErr) { alert('更新失败：' + upErr.message); return; }
+          if (!updated || updated.length === 0) { alert('这条记录没有更新成功，通常是 RLS 缺少 UPDATE 策略'); return; }
           addLog('确认隐患', `记录${rid} 确认${idx}`);
           renderSafetyPage('records');
         }
@@ -448,13 +539,16 @@ if (!updated || updated.length === 0) { alert('这条记录没有更新成功，
     document.querySelectorAll('.false-alarm').forEach(btn => {
       btn.addEventListener('click', async function() {
         const rid = +this.dataset.rid, idx = +this.dataset.idx;
-        const { data: rec } = await supabaseClient.from('risks').select('*').eq('id', rid).single();
+        const { data: rec, error: selErr } = await supabaseClient.from('risks').select('*').eq('id', rid).single();
+        if (selErr) { alert('读取记录失败：' + selErr.message); return; }
         if (rec && rec.status === 'pending') {
           let falseAlarm = rec.false_alarm_risks || [];
           if (!falseAlarm.includes(idx)) falseAlarm.push(idx);
           const total = rec.ai_result.risks.length;
           const newStatus = (falseAlarm.length + (rec.confirmed_risks?.length || 0)) >= total ? (rec.confirmed_risks?.length > 0 ? 'confirmed' : 'false_alarm') : 'pending';
-          await supabaseClient.from('risks').update({ false_alarm_risks: falseAlarm, status: newStatus }).eq('id', rid);
+          const { data: updated, error: upErr } = await supabaseClient.from('risks').update({ false_alarm_risks: falseAlarm, status: newStatus }).eq('id', rid).select();
+          if (upErr) { alert('更新失败：' + upErr.message); return; }
+          if (!updated || updated.length === 0) { alert('这条记录没有更新成功，通常是 RLS 缺少 UPDATE 策略'); return; }
           addLog('标记误报', `记录${rid} 误报${idx}`);
           renderSafetyPage('records');
         }
@@ -467,16 +561,96 @@ if (!updated || updated.length === 0) { alert('这条记录没有更新成功，
         input.addEventListener('change', async (e) => {
           const file = e.target.files[0]; if(!file) return;
           const fileName = `fix/${rid}_${Date.now()}.jpg`;
-          await supabaseClient.storage.from('fix-photos').upload(fileName, file);
+          const { error: upImgErr } = await supabaseClient.storage.from('fix-photos').upload(fileName, file);
+          if (upImgErr) { alert('整改照片上传失败：' + upImgErr.message); return; }
           const { data: urlData } = supabaseClient.storage.from('fix-photos').getPublicUrl(fileName);
           const desc = prompt('整改描述：');
-          await supabaseClient.from('risks').update({ fix_image_path: urlData.publicUrl, fix_desc: desc || '已整改', fix_time: new Date().toISOString(), status: 'fixed' }).eq('id', rid);
+          const { data: updated, error: upErr } = await supabaseClient.from('risks').update({ fix_image_path: urlData.publicUrl, fix_desc: desc || '已整改', fix_time: new Date().toISOString(), status: 'fixed' }).eq('id', rid).select();
+          if (upErr) { alert('更新失败：' + upErr.message); return; }
+          if (!updated || updated.length === 0) { alert('整改状态没有写入成功，通常是 RLS 缺少 UPDATE 策略'); return; }
           addLog('上传整改', `记录${rid} 完成整改`);
           renderSafetyPage('records');
         });
         input.click();
       });
     });
+
+    // 删除单条隐患项
+    document.querySelectorAll('.delete-risk-item').forEach(btn => {
+      btn.addEventListener('click', async function() {
+        const rid = +this.dataset.rid, idx = +this.dataset.idx;
+        const { data: rec, error: selErr } = await supabaseClient.from('risks').select('*').eq('id', rid).single();
+        if (selErr) { alert('读取记录失败：' + selErr.message); return; }
+        if (!rec) { alert('记录不存在或已被删除'); return; }
+        const perm = canDeleteRecord(rec, currentUser.id, userProfile.role, Date.now());
+        if (!perm.ok) { alert('无法删除：' + perm.reason); return; }
+        const risk = rec.ai_result?.risks?.[idx];
+        const total = rec.ai_result?.risks?.length || 0;
+        const ok = await confirmDeleteModal('删除该隐患项',
+          `隐患「${risk?.type || '未命名'}」将从数据库移除（本条记录共 ${total} 项，当前为第 ${idx + 1} 项）。` +
+          (total - 1 === 0 ? '这是最后一项，整条记录连同照片将一并删除。' : '现场照片保留。'));
+        if (!ok) return;
+        const patch = removeRiskItem(rec, idx);
+        if (patch.isEmpty) { await deleteWholeRecord(rec); return; }
+        const { data: updated, error: upErr } = await supabaseClient.from('risks').update({
+          ai_result: patch.ai_result,
+          confirmed_risks: patch.confirmed_risks,
+          false_alarm_risks: patch.false_alarm_risks,
+          status: patch.status
+        }).eq('id', rid).select();
+        if (upErr) { alert('删除失败：' + upErr.message); return; }
+        if (!updated || updated.length === 0) { alert('没有删除成功，通常是 RLS 缺少 UPDATE 策略'); return; }
+        addLog('删除隐患项', `记录${rid} 删除第${idx + 1}项`);
+        refreshAfterDelete(rec);
+      });
+    });
+
+    // 删除整条记录
+    document.querySelectorAll('.delete-record').forEach(btn => {
+      btn.addEventListener('click', async function() {
+        const rid = +this.dataset.rid;
+        const { data: rec, error: selErr } = await supabaseClient.from('risks').select('*').eq('id', rid).single();
+        if (selErr) { alert('读取记录失败：' + selErr.message); return; }
+        if (!rec) { alert('记录不存在或已被删除'); return; }
+        const perm = canDeleteRecord(rec, currentUser.id, userProfile.role, Date.now());
+        if (!perm.ok) { alert('无法删除：' + perm.reason); return; }
+        const ok = await confirmDeleteModal('删除本条记录',
+          `将删除 ${new Date(rec.upload_time).toLocaleString()} 这条记录及其 ${rec.ai_result?.risks?.length || 0} 项隐患，` +
+          `并同步删除现场照片与整改照片文件。`);
+        if (!ok) return;
+        await deleteWholeRecord(rec);
+      });
+    });
+  }
+
+  // 整条删除：先删记录并确认生效，再清理图片，避免出现"图没了记录还在"
+  async function deleteWholeRecord(record) {
+    const { error: delErr } = await supabaseClient.from('risks').delete().eq('id', record.id);
+    if (delErr) { alert('删除失败：' + delErr.message); return; }
+    const { data: remain } = await supabaseClient.from('risks').select('id').eq('id', record.id);
+    if (remain && remain.length > 0) {
+      alert('记录未被真正删除，通常是 RLS 缺少 DELETE 策略，图片已保留未动');
+      return;
+    }
+    const paths = collectStoragePaths(record, true);
+    for (const p of paths) {
+      const slash = p.indexOf('/');
+      if (slash < 0) continue;
+      const { error: stErr } = await supabaseClient.storage
+        .from(p.slice(0, slash)).remove([p.slice(slash + 1)]);
+      if (stErr) console.warn('存储对象删除失败：', p, stErr.message);
+    }
+    addLog('删除记录', `记录${record.id} 整条删除（清理${paths.length}个图片文件）`);
+    refreshAfterDelete(record);
+  }
+
+  function refreshAfterDelete(record) {
+    if (document.getElementById('safetyContent')) { renderSafetyPage('records'); return; }
+    if (document.getElementById('adminContent')) {
+      const detail = document.getElementById('userDetail');
+      if (detail && detail.innerHTML.trim()) showUserData(record.user_id);
+      else renderAdminPage('overview');
+    }
   }
 
   // ==================== 整改单生成（增强手动替换） ====================
@@ -920,9 +1094,11 @@ if (!updated || updated.length === 0) { alert('这条记录没有更新成功，
       const { data: { session } } = await supabaseClient.auth.getSession();
       const token = session.access_token;
       const resp = await fetch(REPORT_FUNCTION, { method:'POST', headers:{'Authorization':`Bearer ${token}`,'Content-Type':'application/json'}, body: JSON.stringify({stats:statsForAI, period:periodLabel}) });
-      const result = await resp.json();
+      const rawRep = await resp.text();
+      let result;
+      try { result = JSON.parse(rawRep); } catch (e) { throw new Error('报告函数返回非JSON：' + rawRep.slice(0, 120)); }
       if (result.success) summary = result.summary; else throw new Error(result.error);
-    } catch (err) { summary = 'AI摘要生成失败，请检查报告函数配置。'; }
+    } catch (err) { summary = 'AI摘要生成失败：' + err.message; }
     window.currentReportData = { statsForAI, filtered, confirmed, summary, periodLabel, type };
     renderReportPreview();
   }

@@ -1,18 +1,4 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>AI+管网安全助手 云端版</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="https://cdn.sheetjs.com/xlsx-0.20.0/package/dist/xlsx.full.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/pizzip@3.1.4/dist/pizzip.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/docxtemplater@3.48.1/build/docxtemplater.min.js"></script>
-  <style>
-    * { margin:0; padding:0; box-sizing:border-box; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fb; color: #2c3e50; display: flex; justify-content: center; align-items: flex-start; min-height: 100vh; padding: 12px; }
-    .app-container { width: 100%; max-width: 520px; background: #ffffff; border-radius: 24px; box-shadow: 0 12px 40px rgba(0,0,0,0.08); overflow: hidden; display: flex; flex-direction: column; min-height: 90vh; }
+
     .status-bar { background: #1e3b5a; color: white; padding: 10px 20px; display: flex; justify-content: space-between; align-items: center; font-size: 14px; }
     .status-bar button { background: rgba(255,255,255,0.2); border: none; color: white; padding: 5px 12px; border-radius: 20px; font-size: 13px; cursor: pointer; }
     .main-content { flex: 1; padding: 20px; overflow-y: auto; }
@@ -960,9 +946,10 @@
         <h3>📄 生成专业报告</h3>
         <div class="card">
           <label>报告类型：</label>
-          <select id="reportType"><option value="monthly">月度报告</option><option value="quarterly">季度报告</option></select>
-          <label style="margin-left:10px;">选择月份：</label>
+          <select id="reportType"><option value="monthly">月度报告</option><option value="quarterly">季度报告</option><option value="yearly">年度报告</option></select>
+          <label style="margin-left:10px;">选择年月：</label>
           <input type="month" id="reportMonth">
+          <p style="font-size:12px;color:#7f8c8d;margin-top:6px;">季度报告取该月所在季度；年度报告取该月所属年份（1-12月均可）。</p>
           <button class="btn" id="genReportBtn" style="margin-top:12px;">📋 生成报告预览</button>
         </div>
         <div id="reportPreview" class="card" style="display:none;"></div>
@@ -1051,22 +1038,60 @@
     if (exportBtn) exportBtn.addEventListener('click', () => exportDetailedExcel(filtered));
   }
 
+  // ==== REPORT-PERIOD-START ====
+  // 报告周期计算：月度/季度/年度共用一套标签与时间判定，避免各处各算各的
+  function buildReportPeriod(type, year, month) {
+    const q = Math.floor((month - 1) / 3) + 1;
+
+    if (type === 'yearly') {
+      return {
+        label: `${year}年度`,
+        prevLabel: `${year - 1}年度`,
+        inRange: (d) => d.getFullYear() === year,
+        prevInRange: (d) => d.getFullYear() === year - 1
+      };
+    }
+
+    if (type === 'quarterly') {
+      const start = (q - 1) * 3 + 1;
+      const end = start + 2;
+      const prevQNum = q === 1 ? 4 : q - 1;
+      const prevQYear = q === 1 ? year - 1 : year;
+      const pStart = (prevQNum - 1) * 3 + 1;
+      const pEnd = pStart + 2;
+      return {
+        label: `${year}年第${q}季度`,
+        prevLabel: `${prevQYear}年第${prevQNum}季度`,
+        inRange: (d) => d.getFullYear() === year && (d.getMonth() + 1) >= start && (d.getMonth() + 1) <= end,
+        prevInRange: (d) => d.getFullYear() === prevQYear && (d.getMonth() + 1) >= pStart && (d.getMonth() + 1) <= pEnd
+      };
+    }
+
+    // 默认按月，非法类型也回落到这里，不抛异常
+    const prevMonth = month === 1 ? 12 : month - 1;
+    const prevYear = month === 1 ? year - 1 : year;
+    return {
+      label: `${year}年${month}月`,
+      prevLabel: `${prevYear}年${prevMonth}月`,
+      inRange: (d) => d.getFullYear() === year && (d.getMonth() + 1) === month,
+      prevInRange: (d) => d.getFullYear() === prevYear && (d.getMonth() + 1) === prevMonth
+    };
+  }
+  // ==== REPORT-PERIOD-END ====
+
   // ==================== 报告生成 ====================
   async function generateReport() {
     const type = document.getElementById('reportType').value;
     const monthVal = document.getElementById('reportMonth').value;
     if (!monthVal) return alert('请选择月份');
     const [year, month] = monthVal.split('-').map(Number);
-    const periodLabel = type === 'monthly' ? `${year}年${month}月` : `${year}年第${Math.ceil(month/3)}季度`;
+    const reportPeriod = buildReportPeriod(type, year, month);
+    const periodLabel = reportPeriod.label;
     const preview = document.getElementById('reportPreview');
     preview.style.display = 'block'; preview.innerHTML = '<p>正在收集数据并生成AI分析…</p>';
     const { data: allRisks } = await supabaseClient.from('risks').select('*');
     if (!allRisks) { preview.innerHTML = '<p style="color:red;">数据加载失败</p>'; return; }
-    const filtered = allRisks.filter(r => {
-      const d = new Date(r.upload_time);
-      if (type === 'monthly') return d.getFullYear() === year && (d.getMonth()+1) === month;
-      else { const qStart = Math.floor((month-1)/3)*3+1; return d.getFullYear() === year && (d.getMonth()+1) >= qStart && (d.getMonth()+1) <= qStart+2; }
-    });
+    const filtered = allRisks.filter(r => reportPeriod.inRange(new Date(r.upload_time)));
     const confirmed = filtered.filter(r => r.status === 'confirmed' || r.status === 'fixed');
     const totalAnalysis = filtered.length;
     const totalConfirmedRisks = confirmed.reduce((acc, r) => acc + (r.confirmed_risks?.length || 0), 0);
@@ -1078,22 +1103,15 @@
     confirmed.forEach(r => { (r.confirmed_risks || []).forEach(idx => { const risk = r.ai_result?.risks?.[idx]; if (risk) severityCount[risk.severity] = (severityCount[risk.severity]||0)+1; }); });
     const userStats = {};
     filtered.forEach(r => { if (!userStats[r.username]) userStats[r.username] = { analysis:0, confirmed:0 }; userStats[r.username].analysis += 1; if (r.status==='confirmed'||r.status==='fixed') userStats[r.username].confirmed += (r.confirmed_risks?.length||0); });
-    let prevPeriodLabel = '', prevData = null;
-    if (type === 'monthly') {
-      const prevMonth = month===1 ? 12 : month-1; const prevYear = month===1 ? year-1 : year;
-      prevData = allRisks.filter(r => { const d = new Date(r.upload_time); return d.getFullYear()===prevYear && (d.getMonth()+1)===prevMonth; });
-      prevPeriodLabel = `${prevYear}年${prevMonth}月`;
-    } else {
-      const qStart = Math.floor((month-1)/3)*3+1; const prevQStart = qStart-3;
-      if (prevQStart>=1) { prevData = allRisks.filter(r => { const d = new Date(r.upload_time); return d.getFullYear()===year && (d.getMonth()+1)>=prevQStart && (d.getMonth()+1)<=prevQStart+2; }); prevPeriodLabel = `${year}年第${Math.ceil(prevQStart/3)}季度`; }
-    }
+    const prevPeriodLabel = reportPeriod.prevLabel;
+    const prevData = allRisks.filter(r => reportPeriod.prevInRange(new Date(r.upload_time)));
     const prevConfirmed = prevData ? prevData.filter(r => r.status==='confirmed'||r.status==='fixed').reduce((acc,r)=>acc+(r.confirmed_risks?.length||0),0) : 0;
     const statsForAI = { period: periodLabel, totalAnalysis, totalConfirmedRisks, typeDistribution: typeCount, severityDistribution: severityCount, users: userStats, previousPeriod: prevPeriodLabel, previousConfirmedRisks: prevConfirmed, change: prevConfirmed>0 ? ((totalConfirmedRisks-prevConfirmed)/prevConfirmed*100).toFixed(1)+'%' : '无历史数据' };
     let summary = '';
     try {
       const { data: { session } } = await supabaseClient.auth.getSession();
       const token = session.access_token;
-      const resp = await fetch(REPORT_FUNCTION, { method:'POST', headers:{'Authorization':`Bearer ${token}`,'Content-Type':'application/json'}, body: JSON.stringify({stats:statsForAI, period:periodLabel}) });
+      const resp = await fetch(REPORT_FUNCTION, { method:'POST', headers:{'Authorization':`Bearer ${token}`,'Content-Type':'application/json'}, body: JSON.stringify({stats:statsForAI, period:periodLabel, report_type:type}) });
       const rawRep = await resp.text();
       let result;
       try { result = JSON.parse(rawRep); } catch (e) { throw new Error('报告函数返回非JSON：' + rawRep.slice(0, 120)); }

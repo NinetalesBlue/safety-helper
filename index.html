@@ -42,7 +42,7 @@
     .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 15px 0; }
     .stat-box { background: #f0f4f8; padding: 15px; border-radius: 16px; text-align: center; }
     .stat-box .number { font-size: 28px; font-weight: 700; color: #1e3b5a; }
-    .chart-container { width: 100%; height: 220px; margin: 10px 0 20px; }
+    .chart-container { width: 100%; height: 300px; margin: 10px 0 20px; }
     .login-form { padding: 30px 20px; }
     .login-form input { width: 100%; padding: 12px 16px; margin: 8px 0 16px; border-radius: 12px; border: 1px solid #ddd; font-size: 16px; }
     .empty-state { text-align: center; padding: 30px; color: #95a5a6; }
@@ -165,27 +165,55 @@
     else renderSafetyUI();
   }
 
-  // ==================== 隐患类型规范化映射 ====================
-  const RISK_TYPE_MAP = {
-    '警示标识缺失': '警示标识不符合要求',
-    '警示标识不足': '警示标识不符合要求',
-    '安全标志缺失': '警示标识不符合要求',
-    '临边防护缺失': '临边防护缺陷',
-    '临边防护不足': '临边防护缺陷',
-    '临边护栏缺失': '临边防护缺陷',
-    '高处作业无防护': '高处坠落防护缺陷',
-    '高处作业防护不足': '高处坠落防护缺陷',
-    '高处坠落': '高处坠落防护缺陷',
-    '物体打击': '物体打击风险',
-    '坍塌': '坍塌风险',
-    '机械伤害': '机械伤害风险',
-    '触电': '触电风险',
-    '火灾': '火灾风险',
-    '淹溺': '淹溺风险',
-    '车辆伤害': '车辆伤害风险',
-    '中毒窒息': '中毒窒息风险',
-  };
-  function normalizeRiskType(type) { return RISK_TYPE_MAP[type] || type; }
+  // ==================== 隐患类型规范化 ====================
+  // ==== RISK-NORMALIZE-START ====
+  // AI 输出的类型是自由文本（"围栏不完整""标识缺失"），直接统计会碎成几十类。
+  // 这里按关键词归并到标准类目，再按数量取 Top N，超出部分合并为"其他"。
+  const RISK_CATEGORIES = [
+    { name: '临边与基坑防护', keywords: ['临边','防护栏','护栏','围栏','围挡','基坑','沟槽','边坡','支护','施工区域','坠落防护','坍塌'] },
+    { name: '警示标识', keywords: ['标识','标志','警示牌','指示牌','标语','警戒线'] },
+    { name: '高处作业防护', keywords: ['高处','坠落','安全带','脚手架','作业平台','梯子','登高'] },
+    { name: '有限空间作业', keywords: ['有限空间','井内','下井','通风','气体检测','中毒','窒息','缺氧'] },
+    { name: '施工用电', keywords: ['用电','电线','电缆','配电','漏电','触电','私拉乱接','接地','电箱'] },
+    { name: '机械设备', keywords: ['机械','设备','起重','吊装','挖掘机','切割机','搅拌机','卷扬机'] },
+    { name: '材料堆放与场地', keywords: ['材料','堆放','杂物','场地','道路','积水','文明施工','码放'] },
+    { name: '消防安全', keywords: ['消防','火灾','灭火器','动火','易燃','氧气瓶','乙炔'] },
+    { name: '个体防护', keywords: ['安全帽','反光','防护服','防护用品','口罩','护目镜'] },
+    { name: '交通与车辆', keywords: ['车辆','交通','运输','行车','限速'] },
+  ];
+  const RISK_OTHER = '其他';
+  const PIE_COLORS = ['#e74c3c','#f39c12','#3498db','#2ecc71','#9b59b6','#1abc9c','#e67e22','#34495e','#95a5a6','#d35400'];
+
+  function normalizeRiskType(type) {
+    const raw = String(type == null ? '' : type).trim();
+    if (!raw) return RISK_OTHER;
+    for (const c of RISK_CATEGORIES) {
+      for (const k of c.keywords) {
+        if (raw.includes(k)) return c.name;
+      }
+    }
+    return RISK_OTHER;
+  }
+
+  // 按数量降序排列；类别数超过 maxSlices 时，尾部合并成"其他"
+  function buildTypeDistribution(typeCount, maxSlices) {
+    const limit = maxSlices || 8;
+    const entries = Object.entries(typeCount || {}).sort((a, b) => b[1] - a[1]);
+    if (entries.length <= limit) {
+      return { labels: entries.map(e => e[0]), data: entries.map(e => e[1]) };
+    }
+    const head = entries.slice(0, limit - 1);
+    const restSum = entries.slice(limit - 1).reduce((s, e) => s + e[1], 0);
+    return {
+      labels: head.map(e => e[0]).concat(RISK_OTHER),
+      data: head.map(e => e[1]).concat(restSum)
+    };
+  }
+
+  function pickColors(n) {
+    return Array.from({ length: n }, (_, i) => PIE_COLORS[i % PIE_COLORS.length]);
+  }
+  // ==== RISK-NORMALIZE-END ====
 
   // ==================== 安全员界面 ====================
   function renderSafetyUI() {
@@ -352,11 +380,23 @@
         if (currentPieChart) { currentPieChart.destroy(); currentPieChart = null; }
         const typeCanvas = document.getElementById('typeChart');
         if (typeCanvas) {
+          const userDist = buildTypeDistribution(typeCount, 8);
+          const userTotal = userDist.data.reduce((a, b) => a + b, 0) || 1;
           currentPieChart = new Chart(typeCanvas, {
             type: 'pie',
             data: {
-              labels: Object.keys(typeCount),
-              datasets: [{ data: Object.values(typeCount), backgroundColor: ['#e74c3c','#f39c12','#3498db','#2ecc71','#9b59b6','#1abc9c'] }]
+              labels: userDist.labels,
+              datasets: [{ data: userDist.data, backgroundColor: pickColors(userDist.labels.length), borderWidth: 1, borderColor: '#fff' }]
+            },
+            options: {
+              plugins: {
+                legend: { position: 'bottom', labels: { boxWidth: 12, padding: 8, font: { size: 11 } } },
+                tooltip: {
+                  callbacks: {
+                    label: (ctx) => `${ctx.label}：${ctx.parsed} 项（${(ctx.parsed / userTotal * 100).toFixed(1)}%）`
+                  }
+                }
+              }
             }
           });
           const downloadBtn = document.getElementById('downloadTypeChartBtn');
@@ -1028,11 +1068,23 @@
       if (currentPieChart) { currentPieChart.destroy(); currentPieChart = null; }
       const canvas = document.getElementById('adminTypeChart');
       if (canvas) {
+        const adminDist = buildTypeDistribution(typeCount, 8);
+        const adminTotal = adminDist.data.reduce((a, b) => a + b, 0) || 1;
         currentPieChart = new Chart(canvas, {
           type: 'pie',
           data: {
-            labels: Object.keys(typeCount),
-            datasets: [{ data: Object.values(typeCount), backgroundColor: ['#e74c3c','#f39c12','#3498db','#2ecc71','#9b59b6','#1abc9c'] }]
+            labels: adminDist.labels,
+            datasets: [{ data: adminDist.data, backgroundColor: pickColors(adminDist.labels.length), borderWidth: 1, borderColor: '#fff' }]
+          },
+          options: {
+            plugins: {
+              legend: { position: 'bottom', labels: { boxWidth: 12, padding: 8, font: { size: 11 } } },
+              tooltip: {
+                callbacks: {
+                  label: (ctx) => `${ctx.label}：${ctx.parsed} 项（${(ctx.parsed / adminTotal * 100).toFixed(1)}%）`
+                }
+              }
+            }
           }
         });
         const downloadBtn = document.getElementById('downloadAdminChartBtn');
